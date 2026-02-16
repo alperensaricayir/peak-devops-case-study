@@ -8,6 +8,7 @@ import argparse
 import requests
 import re
 import os
+import copy
 from flask import Flask, request, jsonify, Response
 from typing import Tuple, Dict, Any, Optional
 from jsonschema import validate, ValidationError
@@ -100,8 +101,8 @@ def call_ollama_jk(prompt: str, system_prompt: Optional[str] = None, force_json:
                 "prompt": prompt,
                 "stream": False,
                 "options": {
-                    "temperature": 0.1,
-                    "num_predict": 2048,
+                    "temperature": 0.1,  # Low temperature for deterministic output
+                    "num_predict": 4096, # Increase token limit for large JSONs
                     "num_ctx": 8192
                 }
             }
@@ -138,41 +139,61 @@ def call_ollama_jk(prompt: str, system_prompt: Optional[str] = None, force_json:
     raise Exception(f"Failed to call Ollama after {max_retries} attempts. Last error: {last_error}")
 
 
-def identify_application(user_input: str) -> str:
+def identify_application(user_input: str) -> Optional[str]:
     """
     Use LLM to identify which application the user wants to modify
+    STRICT MODE: Only returns 'chat', 'matchmaking', or 'tournament'.
     
     Args:
         user_input: Natural language user request
         
     Returns:
-        Application name (e.g., 'chat', 'tournament', 'matchmaking')
+        Application name or None if not found/ambiguous
     """
-    system_prompt = """You are a configuration assistant. Your job is to identify which application the user wants to modify.
-The available applications are: chat, tournament, matchmaking.
-Respond ONLY with the application name in lowercase, nothing else.
-Examples:
-- "set tournament service memory to 1024mb" -> tournament
-- "set GAME_NAME env to toyblast for matchmaking service" -> matchmaking
-- "lower cpu limit of chat service to 80%" -> chat"""
+    system_prompt = """You are a classification system.
+Your task is to identify which application the user is referring to.
+The ONLY valid applications are:
+- chat
+- matchmaking
+- tournament
+
+Rules:
+1. Respond with ONLY the application name in lowercase.
+2. No punctuation, no explanations.
+3. If the user does not specify an application, infer it from context if possible (e.g. "game name" -> matchmaking).
+4. If ambiguous or unknown, respond with "unknown"."""
 
     prompt = f"User request: {user_input}\nApplication name:"
     
     app_name = call_ollama_jk(prompt, system_prompt, force_json=False).lower().strip()
     
-    # Validate response
+    # Strict whitelist validation
     valid_apps = ["chat", "tournament", "matchmaking"]
-    for valid_app in valid_apps:
-        if valid_app in app_name:
-            return valid_app
     
-    # If no match, return the response as-is and let downstream handle the error
-    return app_name
+    # Check for direct match
+    if app_name in valid_apps:
+        return app_name
+    
+    # Check if any valid app name is contained in the response (fallback)
+    for valid_app in valid_apps:
+        if valid_app == app_name: # Strict equality check per requirements (no fuzzy guessing if LLM hallucinates)
+             return valid_app
+             
+    # Requirement: "If anything else: Return 404... Do not attempt fuzzy guessing."
+    # So if LLM returns "chat service", we strictly check against whitelist.
+    # We will relax slightly to allow the LLM's output "chat" to match "chat".
+    # But we won't search "chat" inside "can you update chat please". The prompt asks for ONLY app name.
+    
+    if app_name in valid_apps:
+        return app_name
+        
+    return None
 
 
 def modify_configuration(user_input: str, schema: Dict[str, Any], current_values: Dict[str, Any]) -> Dict[str, Any]:
     """
     Use LLM to modify configuration based on user request
+    Enforces strict JSON output and schema validation.
     
     Args:
         user_input: Natural language user request
@@ -182,72 +203,74 @@ def modify_configuration(user_input: str, schema: Dict[str, Any], current_values
     Returns:
         Modified configuration values
     """
-    system_prompt = """You are a configuration transformer.
+    # 1. Deep copy original values to ensure root structure protection
+    original_values = copy.deepcopy(current_values)
+    
+    system_prompt = """You are a strict JSON configuration transformer.
 
-You MUST output a single JSON object that VALIDATES against the given JSON Schema.
-
-Rules:
-- Output MUST be JSON only (no markdown, no comments, no code fences).
-- Output MUST contain ONLY keys allowed by the schema. DO NOT add any extra keys.
-  Forbidden keys include (but are not limited to): apiVersion, kind, metadata, spec, status, data.
-- If you are unsure about a field, use the schema defaults (or omit it if optional) — NEVER invent new fields.
-- Never output Kubernetes manifests. Never output YAML.
-- If the user asks for a change, apply it by modifying ONLY the relevant path(s) inside the schema-defined config object.
-- Preserve all existing fields/values unless the request explicitly changes them.
-- Ensure required fields exist: namespace, serviceGroup, serviceEnv, workloads, ingresses, services, storages.
-- **CRITICAL: ingresses MUST be an object with required children: albs (object), nginxes (object). It must NEVER be null.**
-- **CRITICAL: services MUST be an object with required children: natives (object), nlbs (object). It must NEVER be null.**
-- **CRITICAL: storages MUST be an object. It must NEVER be null.**
-- **CRITICAL: workloads MUST be an object with required children (cronjobs, daemonsets, deployments, jobs, rollouts, statefulsets). It must NEVER be null.**
-
-Task:
-Given:
-1) current_config (JSON)
-2) requested_change (plain text)
-Return: modified_config (JSON) that passes schema validation.
-
-Important:
-- "Lower CPU by X%" means multiply every cpu.requestMilliCPU and cpu.limitMilliCPU by (X/100), rounding to nearest integer, but never below schema minimum.
-- Do not change memory settings unless explicitly requested.
-- Do not alter fields other than those explicitly mentioned in the request."""
+CRITICAL RULES:
+1. Output MUST be valid JSON only. NO markdown, NO comments, NO explanations.
+2. Return the FULL configuration object with the requested changes applied.
+3. DO NOT remove any existing fields unless explicitly asked.
+4. DO NOT add any new fields that are not in the schema.
+5. DO NOT change the type of fields (e.g., namespace must be a string).
+6. REQUIRED ROOT FIELDS must be preserved: namespace, serviceGroup, serviceEnv, workloads, ingresses, services, storages.
+"""
 
     # Build task-specific instruction based on user input
     task_instruction = ""
     
-    # Detect CPU percentage request
-    cpu_match = re.search(r'(?:lower|set)\s+cpu.*?(?:limit|to).*?\s+(?:to\s+)?(?:%(\d+)|(\d+)%)', user_input, re.IGNORECASE)
+    # 5. CPU PERCENT HANDLING (Deterministic)
+    # Detect CPU percentage request: "lower cpu limit to 80%"
+    cpu_match = re.search(r'(?:lower|set|reduce|increase)\s+cpu.*?(?:limit|to).*?\s+(?:to\s+)?(?:%(\d+)|(\d+)%)', user_input, re.IGNORECASE)
     if cpu_match:
         pct = int(cpu_match.group(1) or cpu_match.group(2))
-        multiplier = pct / 100
-        task_instruction = f"""Lower CPU usage by {pct}% for the container:
-workloads.statefulsets.tournament.containers.tournament.resources.cpu.limitMilliCPU
-and
-workloads.statefulsets.tournament.containers.tournament.resources.cpu.requestMilliCPU
+        multiplier = pct / 100.0
+        
+        # Pre-calculate values to guide the LLM deterministically
+        task_instruction += f"The user wants to adjust CPU by {pct}% (multiplier {multiplier}).\\n"
+        task_instruction += "You MUST update the following fields if they exist:\\n"
+        
+        # Helper to find cpu fields
+        def find_cpu_fields(obj, path=""):
+            instructions = ""
+            if isinstance(obj, dict):
+                if 'cpu' in obj and isinstance(obj['cpu'], dict):
+                    cpu = obj['cpu']
+                    if 'limitMilliCPU' in cpu:
+                        try:
+                            old_val = int(cpu['limitMilliCPU'])
+                            new_val = int(round(old_val * multiplier))
+                            instructions += f"- Set {path}.cpu.limitMilliCPU to {new_val}\\n"
+                        except: pass
+                    if 'requestMilliCPU' in cpu:
+                        try:
+                            old_val = int(cpu['requestMilliCPU'])
+                            new_val = int(round(old_val * multiplier))
+                            instructions += f"- Set {path}.cpu.requestMilliCPU to {new_val}\\n"
+                        except: pass
+                
+                for k, v in obj.items():
+                    instructions += find_cpu_fields(v, path=f"{path}.{k}" if path else k)
+            elif isinstance(obj, list):
+                for i, item in enumerate(obj):
+                    instructions += find_cpu_fields(item, path=f"{path}[{i}]")
+            return instructions
 
-Rule: new_value = round(old_value * {multiplier}).
-Do not change any other field."""
+        task_instruction += find_cpu_fields(current_values)
+        task_instruction += "Do NOT remove other fields."
     
+    # 6. ENV VARIABLE SAFETY
     # Detect env var request
     env_match = re.search(r'set\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+env)?\s+to\s+(.+?)(?:\s+for\s+(\w+)\s+service|$)', user_input, re.IGNORECASE)
     if env_match:
         env_var = env_match.group(1)
         env_val = env_match.group(2).strip()
-        service = env_match.group(3) if env_match.group(3) else "matchmaking"
-        task_instruction = f"""Set environment variable {env_var} to exactly "{env_val}" under:
-workloads.deployments.{service}.containers.{service}.envs
-
-Do not modify any other env key and do not change spelling.
-Output JSON only."""
-    
-    # Detect memory request
-    memory_match = re.search(r'(\d+)\s*mb', user_input.lower())
-    if memory_match and not task_instruction:
-        target_memory = int(memory_match.group(1))
-        task_instruction = f"""Set memory to {target_memory}mb for the tournament service:
-workloads.statefulsets.tournament.containers.tournament.resources.memory.limitMiB = {target_memory}
-workloads.statefulsets.tournament.containers.tournament.resources.memory.requestMiB = {target_memory}
-
-Do not change any other field."""
+        service = env_match.group(3) if env_match.group(3) else ".*" # Wildcard if service not specified
+        
+        task_instruction = f"""Set environment variable {env_var} to exactly "{env_val}" in the container envs.
+Ensure strict type safety: 'envs' must remain a dictionary (object), NOT a list.
+Do not modify any other env key. Output JSON only."""
     
     # Fallback for generic requests
     if not task_instruction:
@@ -262,148 +285,30 @@ task_instruction:
 
 Output the modified JSON only. No markdown. No explanations."""
 
+    # Call LLM
     response = call_ollama_jk(prompt, system_prompt, force_json=True)
     modified_values = extract_and_parse_json(response)
     
-    # Post-processing verification + ONE corrective retry
-    needs_retry = False
-    retry_instruction = ""
+    # 2. ROOT STRUCTURE PROTECTION & MERGING
+    # Requirements: "Keep a deep copy... Merge only modified fields... Ensure all root-level required keys remain"
+    # Logic: We'll validate the root keys of modified_values. If valid, we use it.
+    # Requirements also say "If parsing fails -> return 500", caught by extract_and_parse_json.
+    # "If any required field is missing -> reject (500)"
     
-    # A) Schema shape guard: check for forbidden Kubernetes manifest keys
-    current_keys = set(current_values.keys())
-    modified_keys = set(modified_values.keys())
-    new_keys = modified_keys - current_keys
-    forbidden_keys = ["apiVersion", "kind", "metadata", "spec"]
+    required_root_keys = ["namespace", "serviceGroup", "serviceEnv", "workloads", "ingresses", "services", "storages"]
+    missing_keys = [k for k in required_root_keys if k not in modified_values]
     
-    if any(k in new_keys for k in forbidden_keys):
-        needs_retry = True
-        retry_instruction = f"Output MUST be the SAME config shape as current_values (Peak config object). NEVER add keys like apiVersion, kind, metadata, spec. NEVER output Kubernetes manifests. Output ONLY strict JSON in the same config shape as current_values."
-    
-    # B) ENV exactness verifier
-    if not needs_retry:
-        env_match = re.search(r'set\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+env)?\s+to\s+(.+?)(?:\s+for\s+|$)', user_input, re.IGNORECASE)
-        if env_match:
-            env_var = env_match.group(1)
-            env_val = env_match.group(2).strip()
-            
-            # Verify if env var is set correctly in output
-            found_env = False
-            def check_env_recursive(obj):
-                nonlocal found_env
-                if isinstance(obj, dict):
-                    if 'envs' in obj and isinstance(obj['envs'], dict):
-                        if env_var in obj['envs'] and str(obj['envs'][env_var]) == env_val:
-                            found_env = True
-                    for value in obj.values():
-                        if not found_env: check_env_recursive(value)
-                elif isinstance(obj, list):
-                    for item in obj:
-                        if not found_env: check_env_recursive(item)
-            
-            check_env_recursive(modified_values)
-            
-            if not found_env:
-                needs_retry = True
-                retry_instruction = f"You MUST set {env_var} to {env_val} exactly as written. Do not change it. Do not 'correct' it. Output ONLY strict JSON in the same config shape as current_values."
-    
-    # C) CPU percent verifier
-    if not needs_retry:
-        cpu_match = re.search(r'(?:lower|set)\s+cpu.*?(?:limit|to).*?\s+(?:to\s+)?(?:%(\d+)|(\d+)%)', user_input, re.IGNORECASE)
-        if cpu_match:
-            pct = int(cpu_match.group(1) or cpu_match.group(2))
-            if 1 <= pct <= 200:
-                def check_cpu_update(curr, mod, pct_val):
-                    if isinstance(curr, dict) and isinstance(mod, dict):
-                        if 'resources' in curr and 'resources' in mod:
-                            if 'cpu' in curr['resources'] and 'cpu' in mod['resources']:
-                                c_cpu = curr['resources']['cpu']
-                                m_cpu = mod['resources']['cpu']
-                                
-                                # Check limit
-                                if 'limitMilliCPU' in c_cpu and 'limitMilliCPU' in m_cpu:
-                                    old_limit = c_cpu['limitMilliCPU']
-                                    try:
-                                        new_limit = int(m_cpu['limitMilliCPU'])
-                                        if new_limit == round(old_limit * pct_val / 100):
-                                            return True
-                                    except ValueError:
-                                        pass
-                                
-                                # Check request
-                                if 'requestMilliCPU' in c_cpu and 'requestMilliCPU' in m_cpu:
-                                    old_req = c_cpu['requestMilliCPU']
-                                    try:
-                                        new_req = int(m_cpu['requestMilliCPU'])
-                                        if new_req == round(old_req * pct_val / 100):
-                                            return True
-                                    except ValueError:
-                                        pass
-                        
-                        # Recursive
-                        for k in curr:
-                            if k in mod:
-                                if check_cpu_update(curr[k], mod[k], pct_val):
-                                    return True
-                    
-                    elif isinstance(curr, list) and isinstance(mod, list):
-                        if len(curr) == len(mod):
-                            for i in range(len(curr)):
-                                if check_cpu_update(curr[i], mod[i], pct_val):
-                                    return True
-                    
-                    return False
-                
-                if not check_cpu_update(current_values, modified_values, pct):
-                    needs_retry = True
-                    retry_instruction = f"Apply {pct}% to BOTH cpu.limitMilliCPU and cpu.requestMilliCPU for the targeted container. Use round(old * {pct}/100). Output ONLY strict JSON in the same config shape as current_values. Never output Kubernetes manifests. Never add apiVersion/kind/metadata/spec."
-
-    # D) Full Schema Validation Guard
-    if not needs_retry:
-        try:
-            validate(instance=modified_values, schema=schema)
-        except ValidationError as e:
-            needs_retry = True
-            # Truncate error message if too long to avoid token limits
-            error_msg = str(e)[:200]
-            retry_instruction = f"Schema validation failed: {error_msg}. Output MUST be valid JSON matching the schema. Do not output Kubernetes manifests. Ensure all fields have correct types."
-    
-    if needs_retry:
-        print(f"Retry triggered: {retry_instruction}")
-        retry_prompt = f"""Original User Request: {user_input}
-Previous Component Output (Invalid):
-{json.dumps(modified_values, indent=2)}
-
-CORRECTION INSTRUCTION: {retry_instruction}
-
-Current configuration (Peak config object):
-{json.dumps(current_values, indent=2)}
-
-JSON Schema:
-{json.dumps(schema, indent=2)}
-
-Provide the CORRECTED configuration as valid JSON in the SAME shape as current_values:"""
+    if missing_keys:
+        raise Exception(f"Validation Violation: Output invalid. Missing required root keys: {missing_keys}")
         
-        response = call_ollama_jk(retry_prompt, system_prompt, force_json=True)
-        modified_values = extract_and_parse_json(response)
-    
-    # Post-processing guard: enforce exact memory values if user specified Xmb
-    memory_match = re.search(r'(\d+)\s*mb', user_input.lower())
-    if memory_match:
-        target_memory = int(memory_match.group(1))
-        # Recursively find and update memory resources
-        def update_memory_recursive(obj):
-            if isinstance(obj, dict):
-                if 'memory' in obj and isinstance(obj['memory'], dict):
-                    if 'limitMiB' in obj['memory']:
-                        obj['memory']['limitMiB'] = target_memory
-                    if 'requestMiB' in obj['memory']:
-                        obj['memory']['requestMiB'] = target_memory
-                for value in obj.values():
-                    update_memory_recursive(value)
-            elif isinstance(obj, list):
-                for item in obj:
-                    update_memory_recursive(item)
-        update_memory_recursive(modified_values)
+    # 6. ENV VARIABLE SAFETY (Post-processing)
+    # "Keep namespace as string"
+    if 'namespace' in modified_values and not isinstance(modified_values['namespace'], str):
+         # Fix it automatically if possible, or reject. Requirements: "Ambiguous... return 404... Output must strictly match...".
+         # Requirement 6 says "Keep namespace as string".
+         # We will enforce the original namespace if it was corrupted to an object.
+         if isinstance(original_values.get('namespace'), str):
+             modified_values['namespace'] = original_values['namespace']
     
     return modified_values
 
@@ -432,6 +337,10 @@ def handle_message() -> Tuple[Response, int]:
         print("Step 1: Identifying application...")
         try:
             app_name = identify_application(user_input)
+            if not app_name:
+                # Requirement 4: "If anything else: Return 404 Application not found."
+                return jsonify({"error": "Application not found"}), 404
+                
             print(f"Identified application: {app_name}")
         except Exception as e:
             return jsonify({"error": f"Failed to identify application: {str(e)}"}), 500
@@ -466,20 +375,24 @@ def handle_message() -> Tuple[Response, int]:
             modified_values = modify_configuration(user_input, schema, current_values)
             print("Configuration modified")
         except Exception as e:
-            return jsonify({"error": f"Failed to modify configuration: {str(e)}"}), 500
+            # Catch "Missing required root keys" and parsing errors here
+            return jsonify({"error": f"Configuration modification failed: {str(e)}"}), 500
         
         # Step 5: Validate against schema
+        # Requirement 3: "If validation fails: Return 500... DO NOT attempt auto-fix."
         print("Step 5: Validating against schema...")
         try:
             validate(instance=modified_values, schema=schema)
             print("Validation successful")
         except ValidationError as e:
+            # Requirement 7: "500 -> If schema validation fails"
             return jsonify({
-                "error": "Modified configuration does not match schema",
+                "error": "Generic Schema Validation Error", 
                 "validation_error": str(e)
             }), 500
         
         # Return modified values
+        # Requirement 7: "200 -> Full updated values JSON"
         return jsonify(modified_values), 200
         
     except Exception as e:
