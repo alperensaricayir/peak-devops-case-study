@@ -1,0 +1,160 @@
+version: '3.8'
+
+services:
+  # Ollama service for local LLM
+  # Default: CPU-only (works on all machines)
+  # GPU: Use 'docker compose --profile gpu up -d' to enable NVIDIA GPU
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    restart: always
+    entrypoint: [ "/bin/sh", "-c" ]
+    command: >
+      "ollama serve &
+       pid=$! &&
+       sleep 10 &&
+       ollama pull llama3.2:3b &&
+       wait $pid"
+    healthcheck:
+      test: [ "CMD", "ollama", "list" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    profiles:
+      - cpu
+
+  # Ollama with GPU support (activated with --profile gpu)
+  ollama-gpu:
+    image: ollama/ollama:latest
+    container_name: ollama-gpu
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    restart: always
+    entrypoint: [ "/bin/sh", "-c" ]
+    command: >
+      "ollama serve &
+       pid=$! &&
+       sleep 10 &&
+       ollama pull llama3.2:3b &&
+       wait $pid"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [ gpu ]
+    healthcheck:
+      test: [ "CMD", "ollama", "list" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    profiles:
+      - gpu
+
+  # Schema Service
+  schema-service:
+    build:
+      context: ./schema-server
+      dockerfile: Dockerfile
+    container_name: schema-service
+    ports:
+      - "5001:5001"
+    volumes:
+      - ./data/schemas:/data/schemas:ro
+    restart: always
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -f http://localhost:5001/health || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Values Service
+  values-service:
+    build:
+      context: ./values-server
+      dockerfile: Dockerfile
+    container_name: values-service
+    ports:
+      - "5002:5002"
+    volumes:
+      - ./data/values:/data/values:ro
+    restart: always
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -f http://localhost:5002/health || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Bot Service
+  bot-service:
+    build:
+      context: ./bot-server
+      dockerfile: Dockerfile
+    container_name: bot-service
+    ports:
+      - "5003:5003"
+    depends_on:
+      schema-service:
+        condition: service_healthy
+      values-service:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    restart: always
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -f http://localhost:5003/health || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    environment:
+      - PYTHONUNBUFFERED=1
+      - OLLAMA_URL=http://ollama:11434
+    profiles:
+      - cpu
+
+  # Bot Service for GPU profile
+  bot-service-gpu:
+    build:
+      context: ./bot-server
+      dockerfile: Dockerfile
+    container_name: bot-service-gpu
+    ports:
+      - "5003:5003"
+    depends_on:
+      schema-service:
+        condition: service_healthy
+      values-service:
+        condition: service_healthy
+      ollama-gpu:
+        condition: service_healthy
+    restart: always
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -f http://localhost:5003/health || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    environment:
+      - PYTHONUNBUFFERED=1
+      - OLLAMA_URL=http://ollama-gpu:11434
+    profiles:
+      - gpu
+
+volumes:
+  ollama-data:
+    driver: local
